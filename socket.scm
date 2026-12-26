@@ -38,28 +38,20 @@
 
 
 (import scheme)
-(cond-expand
- (chicken-4
-  (import (except chicken errno) foreign)
-  (use foreigners)
-  (use srfi-4 extras ports)
-  (use (only srfi-13 string-index))
-  (use srfi-18))
- (else
-  (import (chicken foreign))
-  (import (chicken format))
-  (import (chicken syntax))
-  (begin-for-syntax
-   (import (chicken format)))
-  (import (chicken fixnum))
-  (import (chicken port))
-  (import (chicken time))
-  (import (chicken condition))
-  (import (chicken blob))
-  (import (srfi 4))
-  (import (only (srfi 13) string-index))
-  (import (srfi 18))
-  (import foreigners)))
+(import (chicken foreign))
+(import (chicken format))
+(import (chicken syntax))
+(begin-for-syntax
+ (import (chicken format)))
+(import (chicken fixnum))
+(import (chicken port))
+(import (chicken time))
+(import (chicken condition))
+(import (chicken blob))
+(import (srfi 4))
+(import (only (srfi 13) string-index))
+(import (srfi 18))
+(import foreigners)
 
 ;; Note: port->fileno stopped depending on Unit tcp's tcp-port->fileno
 ;; as of Chicken 4.8.1 (9f973003b1e2 Oct 28 2012), so we no longer
@@ -1174,37 +1166,6 @@
 			  (if (eq? buflen 0) 
 			      m
 			      (loop n m start) ) ) ) ) )
-	       #-scan-buffer-line-returns-3-vals
-	       (lambda (p limit)	; read-line
-		 (let loop ((str #f)
-			    (limit (or limit most-positive-fixnum)))
-		   (cond ((fx< bufindex buflen)
-			  (##sys#scan-buffer-line
-			   buf 
-			   (fxmin buflen limit)
-			   bufindex
-			   (lambda (pos2 next)
-			     (let* ((len (fx- pos2 bufindex))
-				    (dest (##sys#make-string len)))
-			       (##core#inline "C_substring_copy" buf dest bufindex pos2 0)
-			       (set! bufindex next)
-			       (cond ((eq? pos2 limit) ; no line-terminator, hit limit
-				      (if str (##sys#string-append str dest) dest))
-				     ((eq? pos2 next) ; no line-terminator, hit buflen
-				      (read-input)
-				      (if (fx>= bufindex buflen)
-					  (or str "")
-					  (loop (if str (##sys#string-append str dest) dest)
-						(fx- limit len)) ) )
-				     (else 
-				      (##sys#setislot p 4 (fx+ (##sys#slot p 4) 1))
-				      (if str (##sys#string-append str dest) dest)) ) ) ) ) )
-			 (else
-			  (read-input)
-			  (if (fx< bufindex buflen)
-			      (loop str limit)
-			      #!eof) ) ) ) )
-	       #+scan-buffer-line-returns-3-vals
 	       (lambda (p limit)	; read-line
 		 (when (fx>= bufindex buflen)
 		   (read-input))

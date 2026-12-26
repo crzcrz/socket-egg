@@ -77,10 +77,7 @@
 ;; files.  The include seems to reset the eval environment to what's imported
 ;; in this module by the include point.
 (import scheme)
-(cond-expand
-  (chicken-4
-    (import (only chicken include)))
-  (else (import (chicken base))))
+(import (chicken base))
 (include "socket.scm")
 
 )
