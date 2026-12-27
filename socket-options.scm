@@ -222,7 +222,7 @@
 
 #|
 (define (make-linger-storage)
-  (make-blob (foreign-value "sizeof(struct linger)" int)))
+  (make-bytevector (foreign-value "sizeof(struct linger)" int)))
 (define (encode-linger-option state time)
   (let ((blob (make-linger-storage)))
     ((foreign-lambda* void ((scheme-pointer ptr) (int onoff) (int linger))
@@ -250,9 +250,9 @@
                   (set-boolean-option 'set-socket-option s level name val))
                  ((fixnum? val)
                   (set-integer-option 'set-socket-option s level name val))
-                 ((blob? val)
+                 ((bytevector? val)
                   (check-error 'set-socket-option
-                               (setsockopt s level name val (blob-size val))))
+                               (setsockopt s level name val (bytevector-length val))))
                  ((string? val)
                   (check-error 'set-socket-option
                                (setsockopt s level name val (string-length val))))
@@ -276,14 +276,14 @@
         ((not len)
          (get-integer-option 'get-socket-option s level name))
         (else
-         (let ((buf (make-blob len)))
+         (let ((buf (make-bytevector len)))
            (let-location ((sz int len))
              (let ((s (if (socket? s) (socket-fileno s) s)))
                ;; FIXME: Report unsupported error correctly
                (check-error 'get-socket-option (getsockopt s level name buf (location sz))))
              (if (= sz len)
                  buf
-                 (let ((retbuf (make-blob sz)))
+                 (let ((retbuf (make-bytevector sz)))
                    ((foreign-lambda void C_memcpy scheme-pointer scheme-pointer int)
                     retbuf buf sz)
                    retbuf)))))))

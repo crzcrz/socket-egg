@@ -2,6 +2,7 @@
 (synopsis "Interface to the BSD socket API")
 (author "Jim Ursetto")
 (dependencies srfi-13 srfi-18 foreigners feature-test)
+(test-dependencies test)
 (license "BSD")
 (category net)
 (version "0.3.3")
