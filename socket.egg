@@ -11,6 +11,7 @@
                                    (custom-build "build-socket-config")
                                    (source-dependencies "socket-features.scm"))
             (extension socket
+                       (types-file)
                        (source "socket-mod.scm")
                        (source-dependencies "socket.scm")
                        (component-dependencies socket-config.scm)

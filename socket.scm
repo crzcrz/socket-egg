@@ -5,7 +5,7 @@
 ;; Some code was derived from Chicken core tcp.scm.
 
 ;; Copyright (c) 2026, Stanislav Kljuhhin
-;; Copyright (c) 2011-2012, Jim Ursetto
+;; Copyright (c) 2011-2026, Jim Ursetto
 ;; Copyright (c) 2008-2011, The Chicken Team
 ;; Copyright (c) 2000-2007, Felix L. Winkelmann
 ;; All rights reserved.
