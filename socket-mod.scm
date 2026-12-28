@@ -18,7 +18,7 @@
  addrinfo-address addrinfo-canonname addrinfo?
 
  socket-connect-timeout socket-receive-timeout socket-send-timeout socket-accept-timeout
- socket socket-fileno socket-family socket-type socket-protocol socket?
+ create-socket socket socket-fileno socket-family socket-type socket-protocol socket?
  socket-connect socket-connect/ai
  socket-bind
  socket-listen
@@ -77,10 +77,8 @@
 ;; files.  The include seems to reset the eval environment to what's imported
 ;; in this module by the include point.
 (import scheme)
-(cond-expand
-  (chicken-4
-    (import (only chicken include)))
-  (else (import (chicken base))))
+(import (except (chicken base) define-record define-record-type))
+(import (chicken type))
 (include "socket.scm")
 
 )

@@ -1,14 +1,9 @@
 ;;; Local macros
 
 (import scheme)
-(cond-expand
-  (chicken-4
-    (import-for-syntax srfi-13))
-  (else
-    (import (chicken syntax))
-    (begin-for-syntax
-     (import (chicken string))
-     (import (srfi 13)))))
+(import (chicken syntax))
+(import-for-syntax (chicken string))
+(import-for-syntax (srfi 13))
 
 ;; ;; (local 'ip/multicast-ttl) => '_ip_multicast_ttl
 ;; (define-for-syntax (local s)
@@ -18,6 +13,7 @@
 (define-for-syntax (local sym)
   (string->symbol
    (string-translate (string-upcase (symbol->string sym)) "/-" #\_)))
+
 ;; (c-name 'ip/multicast-ttl) => "IP_MULTICAST_TTL"
 (define-for-syntax (c-name sym)
   (string-translate (string-upcase (symbol->string sym)) "/-" #\_))
@@ -96,6 +92,7 @@
 ;; and safer.  (Note this does use the foreign-vars instead of
 ;; the constants, so it needs to test for -1 instead of #f.)
 
+(: unsupported-socket-option (symbol -> noreturn))
 (define (unsupported-socket-option name)
   ;; Deduplicates code in define-socket-option.  More savings could
   ;; be achieved by not printing "name".
@@ -163,12 +160,17 @@
 
 ;;; FFI
 
+(: setsockopt (fixnum fixnum fixnum * fixnum -> fixnum))
 (define setsockopt (foreign-lambda int "setsockopt" int int int scheme-pointer int))
+
+(: getsockopt (fixnum fixnum fixnum * * -> fixnum))
 (define getsockopt (foreign-lambda int "typecorrect_getsockopt" int int int scheme-pointer c-pointer))
 
+(: setsockopt/int (fixnum fixnum fixnum fixnum -> fixnum))
 (define setsockopt/int
   (foreign-lambda* int ((int sock) (int level) (int name) (int val))
                    "return(setsockopt(sock, level, name, (const void *)&val, sizeof(val)));"))
+(: getsockopt/int (fixnum fixnum fixnum pointer -> fixnum))
 (define getsockopt/int
   (foreign-lambda* int ((int sock) (int level) (int name) ((c-pointer int) ret))
                    "socklen_t sz = sizeof(*ret);"
@@ -179,6 +181,7 @@
 (define-inline (check-boolean where x)
   (unless (boolean? x)
     (type-error where "bad argument type: not a boolean" x)))
+
 (define-inline (check-error where err)
   (let ((no errno))
     (when (fx= -1 err)
@@ -189,19 +192,24 @@
             (##sys#update-errno)
             (##sys#signal-hook #:network-error where (strerror no)))))))
 
+(: set-integer-option (symbol (or (struct socket) fixnum) fixnum fixnum integer -> undefined))
 (define (set-integer-option where s level name val)
-  (##sys#check-exact val where)
+  (##sys#check-exact-integer val where)
   (let ((s (if (socket? s) (socket-fileno s) s)))
     (let ((err (setsockopt/int s level name val)))
       (check-error where err)
       (void))))
 
+(: set-boolean-option (symbol (or (struct socket) fixnum) fixnum fixnum boolean -> undefined))
 (define (set-boolean-option where s level name val)
   (check-boolean where val)
   (set-integer-option where s level name (if val 1 0)))
+
+(: get-boolean-option (symbol (or (struct socket) fixnum) fixnum fixnum -> boolean))
 (define (get-boolean-option where s level name)
   (not (= 0 (get-integer-option where s level name))))
 
+(: get-integer-option (symbol (or (struct socket) fixnum) fixnum fixnum -> fixnum))
 (define (get-integer-option where s level name)
   (let ((s (if (socket? s) (socket-fileno s) s)))
     (let-location ((val int))
@@ -209,6 +217,7 @@
         (check-error where err)
         val))))
 
+(: set-readonly-option (symbol (or (struct socket) fixnum) fixnum fixnum * -> noreturn))
 (define (set-readonly-option where s level name val)
   (network-error where "socket option is read-only"))
 
@@ -226,7 +235,7 @@
 
 #|
 (define (make-linger-storage)
-  (make-blob (foreign-value "sizeof(struct linger)" int)))
+  (make-bytevector (foreign-value "sizeof(struct linger)" int)))
 (define (encode-linger-option state time)
   (let ((blob (make-linger-storage)))
     ((foreign-lambda* void ((scheme-pointer ptr) (int onoff) (int linger))
@@ -243,6 +252,7 @@
 ;; (decode-linger-option (get-socket-option S sol/socket so/linger (make-linger-storage)))
 |#
 
+(: set-socket-option ((or (struct socket) fixnum) (or false fixnum) (or false fixnum) * -> undefined))
 (define (set-socket-option s level name val)
   (cond ((not level)
          (unsupported-error 'set-socket-option "socket option level not supported"))
@@ -254,9 +264,9 @@
                   (set-boolean-option 'set-socket-option s level name val))
                  ((fixnum? val)
                   (set-integer-option 'set-socket-option s level name val))
-                 ((blob? val)
+                 ((bytevector? val)
                   (check-error 'set-socket-option
-                               (setsockopt s level name val (blob-size val))))
+                               (setsockopt s level name val (bytevector-length val))))
                  ((string? val)
                   (check-error 'set-socket-option
                                (setsockopt s level name val (string-length val))))
@@ -272,6 +282,7 @@
 ;; If you know the correct length ahead of time, no copy is done.
 ;; (get-socket-option s sol/socket so/reuseaddr 1024) => #${04000000}
 ;; (get-socket-option s sol/socket so/reuseaddr)      => 4
+(: get-socket-option ((or (struct socket) fixnum) (or false fixnum) (or false fixnum) #!optional (or false fixnum) -> (or fixnum bytevector)))
 (define (get-socket-option s level name #!optional len)
   (cond ((not level)
          (unsupported-error 'get-socket-option "socket option level not supported"))
@@ -280,14 +291,14 @@
         ((not len)
          (get-integer-option 'get-socket-option s level name))
         (else
-         (let ((buf (make-blob len)))
+         (let ((buf (make-bytevector len)))
            (let-location ((sz int len))
              (let ((s (if (socket? s) (socket-fileno s) s)))
                ;; FIXME: Report unsupported error correctly
                (check-error 'get-socket-option (getsockopt s level name buf (location sz))))
              (if (= sz len)
                  buf
-                 (let ((retbuf (make-blob sz)))
+                 (let ((retbuf (make-bytevector sz)))
                    ((foreign-lambda void C_memcpy scheme-pointer scheme-pointer int)
                     retbuf buf sz)
                    retbuf)))))))
@@ -348,42 +359,81 @@
   ;; Also, so/exclusiveaddruse may not be available, so we explicitly feature
   ;; test for it; define-socket-option expects the foreign var to be defined,
   ;; and define-optional-socket-option won't fall back to so/reuseaddr.
+  (: set-reuse-option (symbol (or (struct socket) fixnum) fixnum fixnum boolean -> undefined))
   (define (set-reuse-option where s level name val)
     (handle-exceptions exn
         (set-boolean-option where s level so/reuseaddr val)
       (set-boolean-option where s level name val)))
+
+  (: get-reuse-option (symbol (or (struct socket) fixnum) fixnum fixnum -> boolean))
   (define (get-reuse-option where s level name)
     (handle-exceptions exn
         (get-boolean-option where s level so/reuseaddr)
       (get-boolean-option where s level name)))
 
+  (: so-reuse-address? ((or (struct socket) fixnum) #!optional boolean -> (or boolean undefined)))
   (define-socket-option so-reuse-address? sol/socket so/exclusiveaddruse
                         set-reuse-option get-reuse-option))
  (else
+  (: so-reuse-address? ((or (struct socket) fixnum) #!optional boolean -> (or boolean undefined)))
   (define-boolean-option so-reuse-address? sol/socket so/reuseaddr)))
 
+(: so-debug? ((or (struct socket) fixnum) #!optional boolean -> (or boolean undefined)))
 (define-boolean-option so-debug? sol/socket so/debug)
+
+(: so-accept-connections? ((or (struct socket) fixnum) #!optional boolean -> (or boolean undefined)))
 (define-socket-option  so-accept-connections? sol/socket so/acceptconn set-readonly-option get-boolean-option)
+
+(: so-keep-alive? ((or (struct socket) fixnum) #!optional boolean -> (or boolean undefined)))
 (define-boolean-option so-keep-alive? sol/socket so/keepalive)
+
+(: so-dont-route? ((or (struct socket) fixnum) #!optional boolean -> (or boolean undefined)))
 (define-boolean-option so-dont-route? sol/socket so/dontroute)
+
+(: so-broadcast? ((or (struct socket) fixnum) #!optional boolean -> (or boolean undefined)))
 (define-boolean-option so-broadcast? sol/socket so/broadcast)
+
 ;(define-socket-option so-linger sol/socket so/linger set-linger-option get-linger-option)
+;
+(: so-oob-inline? ((or (struct socket) fixnum) #!optional boolean -> (or boolean undefined)))
 (define-boolean-option so-oob-inline? sol/socket so/oobinline)
+
+(: so-send-buffer ((or (struct socket) fixnum) #!optional integer -> (or integer undefined)))
 (define-integer-option so-send-buffer sol/socket so/sndbuf)
+
+(: so-receive-buffer ((or (struct socket) fixnum) #!optional integer -> (or integer undefined)))
 (define-integer-option so-receive-buffer sol/socket so/rcvbuf)
+
+(: so-send-low-water ((or (struct socket) fixnum) #!optional integer -> (or integer undefined)))
 (define-integer-option so-send-low-water sol/socket so/sndlowat)
+
+(: so-receive-low-water ((or (struct socket) fixnum) #!optional integer -> (or integer undefined)))
 (define-integer-option so-receive-low-water sol/socket so/rcvlowat)
+
 ;(define-socket-option so-receive-timeout sol/socket so/rcvtimeo set-timeval-option get-timeval-option)
 ;(define-socket-option so-send-timeout sol/socket so/sndtimeo set-timeval-option get-timeval-option)
+
+(: so-error ((or (struct socket) fixnum) #!optional integer -> (or integer undefined)))
 (define-socket-option  so-error sol/socket so/error set-readonly-option get-integer-option)
+
+(: so-type ((or (struct socket) fixnum) #!optional integer -> (or integer undefined)))
 (define-socket-option  so-type sol/socket so/type set-readonly-option get-integer-option)
 
 ;;; TCP options
 
+(: tcp-no-delay? ((or (struct socket) fixnum) #!optional boolean -> (or boolean undefined)))
 (define-boolean-option tcp-no-delay? ipproto/tcp tcp/nodelay)
+
+(: tcp-max-segment-size ((or (struct socket) fixnum) #!optional integer -> (or integer undefined)))
 (define-optional-integer-option tcp-max-segment-size ipproto/tcp tcp/maxseg)
+
+(: tcp-no-push? ((or (struct socket) fixnum) #!optional boolean -> (or boolean undefined)))
 (define-optional-boolean-option tcp-no-push? ipproto/tcp tcp/nopush)
+
+(: tcp-no-options? ((or (struct socket) fixnum) #!optional boolean -> (or boolean undefined)))
 (define-optional-boolean-option tcp-no-options? ipproto/tcp tcp/noopt)
+
+(: tcp-keep-alive ((or (struct socket) fixnum) #!optional integer -> (or integer undefined)))
 (define-optional-integer-option tcp-keep-alive ipproto/tcp tcp/keepalive)
 
 ;;; IP options
@@ -391,11 +441,17 @@
 ;; Most of the IP option interface is currently unimplemented as it
 ;; seems to differ widely between systems.
 ;; TODO Multicast should be implemented if present.
+(: ip-header-included? ((or (struct socket) fixnum) #!optional boolean -> (or boolean undefined)))
 (define-boolean-option ip-header-included? ipproto/ip ip/hdrincl)
+
+(: ip-type-of-service ((or (struct socket) fixnum) #!optional integer -> (or integer undefined)))
 (define-integer-option ip-type-of-service ipproto/ip ip/tos)
+
+(: ip-time-to-live ((or (struct socket) fixnum) #!optional integer -> (or integer undefined)))
 (define-integer-option ip-time-to-live ipproto/ip ip/ttl)
 
+(: ipv6-v6-only? ((or (struct socket) fixnum) #!optional boolean -> (or boolean undefined)))
 (define-optional-socket-option ipv6-v6-only? ipproto/ipv6 ipv6/v6only
   set-boolean-option get-boolean-option)
-;;(define-boolean-option ipv6-v6-only? ipproto/ipv6 ipv6/v6only)
 
+;;(define-boolean-option ipv6-v6-only? ipproto/ipv6 ipv6/v6only)
