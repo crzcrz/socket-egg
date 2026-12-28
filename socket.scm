@@ -42,8 +42,7 @@
 (import (chicken foreign))
 (import (chicken format))
 (import (chicken syntax))
-(begin-for-syntax
- (import (chicken format)))
+(import-for-syntax (chicken format))
 (import (chicken fixnum))
 (import (chicken port))
 (import (chicken time))
@@ -53,6 +52,7 @@
 (import (only (srfi 13) string-index))
 (import (srfi 18))
 (import foreigners)
+(import typed-records)
 
 ;; Note: port->fileno stopped depending on Unit tcp's tcp-port->fileno
 ;; as of Chicken 4.8.1 (9f973003b1e2 Oct 28 2012), so we no longer
@@ -64,25 +64,32 @@
 ;;; error handling
 
 (define-foreign-variable errno int "errno")
+
+(: strerror (fixnum -> string))
 (define strerror (foreign-lambda c-string "skt_strerror" int))
 
 (define-inline (type-error where msg . args)
   (apply ##sys#signal-hook #:type-error where msg args))
+
 (define-inline (domain-error where msg . args)
   (apply ##sys#signal-hook #:domain-error where msg args))
+
 (define-inline (network-error where msg . args)
   (apply ##sys#signal-hook #:network-error where msg args))
+
 (define-inline (network-error/errno where msg . args)
   (let ((err errno))
     (##sys#update-errno) ;; Note that this may cause context switch, and wipe out errno
     (apply ##sys#signal-hook #:network-error where
            (string-append msg " - " (strerror err))
            args)))
+
 (define-inline (network-error/errno* where err msg . args)
 ;;(##sys#update-errno)
   (apply ##sys#signal-hook #:network-error where
          (string-append msg " - " (strerror err))
          args))
+
 (define-inline (transient-network-error/errno* where err msg . args)
   (abort
    (make-composite-condition
@@ -92,6 +99,7 @@
     (make-property-condition 'i/o)
     (make-property-condition 'net 'errno err)
     (make-property-condition 'transient))))
+
 (define-inline (unsupported-error where msg . args)
   (abort
    (make-composite-condition
@@ -118,33 +126,42 @@
           ,(sprintf "#ifndef ~A\n#define ~A 0\n#endif\n" name name))
          (,(r 'define-foreign-variable) ,name ,(r 'int) ,(symbol->string name)))))))
 
+(: integer->address-family (fixnum -> (or symbol null)))
+(: address-family->integer ((or symbol (list-of symbol)) -> fixnum))
 (define-foreign-enum-type (address-family int)
   (address-family->integer integer->address-family)
   ((af/unspec AF_UNSPEC) AF_UNSPEC)
   ((af/inet AF_INET) AF_INET)
-  ((af/inet6 AF_INET6) AF_INET6)
-;; #+AF_UNIX ((af/unix AF_UNIX) AF_UNIX)
-  )
+  ((af/inet6 AF_INET6) AF_INET6))
+
+;; Would not work inside a macro.
 #+AF_UNIX (define-foreign-variable AF_UNIX int "AF_UNIX")
+
 (define af/unspec AF_UNSPEC)
 (define af/inet AF_INET)
 (define af/inet6 AF_INET6)
 (define af/unix #? (AF_UNIX AF_UNIX #f))
 
+(: integer->socket-type (fixnum -> (or symbol null)))
+(: socket-type->integer ((or symbol (list-of symbol)) -> fixnum))
 (define-foreign-enum-type (socket-type int)
   (socket-type->integer integer->socket-type)
   ((sock/stream SOCK_STREAM) SOCK_STREAM)
   ((sock/dgram  SOCK_DGRAM)  SOCK_DGRAM)
   ((sock/raw    SOCK_RAW)    SOCK_RAW))
+
 (define sock/stream SOCK_STREAM)
 (define sock/dgram  SOCK_DGRAM)
 (define sock/raw    SOCK_RAW)
 
 ;; These are for address-information, not socket options -- so TCP and UDP only.
+(: integer->protocol-type (fixnum -> (or symbol null)))
+(: protocol-type->integer ((or symbol (list-of symbol)) -> fixnum))
 (define-foreign-enum-type (protocol-type int)
   (protocol-type->integer integer->protocol-type)
   ((ipproto/tcp IPPROTO_TCP)  IPPROTO_TCP)
   ((ipproto/udp IPPROTO_UDP)  IPPROTO_UDP))
+
 (define ipproto/tcp IPPROTO_TCP)
 (define ipproto/udp IPPROTO_UDP)
 
@@ -186,10 +203,12 @@
 
 (define-foreign-record-type (sa "struct sockaddr")
   (int sa_family sa-family))
+
 (define-foreign-variable _sockaddr_storage_size int "sizeof(struct sockaddr_storage)")
 
-(define-record sockaddr family blob)
+(define-record sockaddr (family : fixnum) (blob : bytevector))
 
+(: sa->sockaddr (pointer fixnum -> (or false (struct sockaddr))))
 (define (sa->sockaddr sa len)    ;; sa -- c-pointer; len -- length of sockaddr struct
   (if (= len 0)     ;; for example, socket-receive-from! returns 0 len on connection-oriented socket
       #f
@@ -199,8 +218,11 @@
                         b sa len)
                        b))))
 
+(: sockaddr-len ((struct sockaddr) -> fixnum))
 (define (sockaddr-len A)
   (bytevector-length (sockaddr-blob A)))
+
+(: sockaddr-address ((struct sockaddr) -> (or false string)))
 (define (sockaddr-address A)
   (let ((af (sockaddr-family A)))
     (cond ((or (= af AF_INET)
@@ -213,6 +235,7 @@
 
 ;; Port and path will return #f if called on the wrong sockaddr type.
 ;; Maybe throw an error instead?
+(: sockaddr-port ((struct sockaddr) -> fixnum))
 (define (sockaddr-port A)
   (or
    ((foreign-lambda* scheme-object ((scheme-pointer sa))
@@ -222,6 +245,8 @@
       "default: C_return(C_SCHEME_FALSE); }")
     (sockaddr-blob A))
    (network-error 'sockaddr-port "unable to obtain port for socket address" A)))
+
+(: sockaddr-path ((struct sockaddr) -> string))
 (define (sockaddr-path A)
   #? (AF_UNIX
       (or
@@ -242,6 +267,7 @@
              )))
 
 ;; Convert socket address/path to a compact string, mainly for display purposes.
+(: sockaddr->string ((struct sockaddr) -> (or false string)))
 (define (sockaddr->string A)
   (let ((af (sockaddr-family A)))
     (cond ((or (= af AF_INET)
@@ -292,7 +318,9 @@
            x)))))
 
 (define-record addrinfo
-  flags family socktype protocol address canonname)
+  (flags : fixnum) (family : fixnum) (socktype : fixnum) (protocol : fixnum)
+  (address : (or false (struct sockaddr))) (canonname : (or false string)))
+
 (set-record-printer! 'addrinfo
   (lambda (a out)
     (fprintf out "#<addrinfo ~S ~S ~S ~S~A>"
@@ -306,6 +334,7 @@
              ;; (addrinfo-flags a)          ;; flag display isn't that interesting
              )))
 
+(: ai->addrinfo (pointer -> (struct addrinfo)))
 (define (ai->addrinfo ai)           ;; construct addrinfo obj from ai ptr, with embedded sockaddr obj
   (make-addrinfo
    (ai-flags ai)
@@ -314,10 +343,13 @@
    (ai-protocol ai)
    (ai->sockaddr ai)
    (ai-canonname ai)))
+
+(: ai->sockaddr (pointer -> (or false (struct sockaddr))))
 (define (ai->sockaddr ai)           ;; direct construction of sockaddr object from ai pointer
   (and-let* ((addr (ai-addr ai)))
     (sa->sockaddr addr (ai-addrlen ai))))
 
+(: ai-list->addrinfo (pointer -> (list-of (struct addrinfo))))
 (define (ai-list->addrinfo ai)      ;; construct addrinfo object list from ai linked list
   (let loop ((ai ai)
              (L '()))
@@ -326,6 +358,7 @@
               (cons (ai->addrinfo ai) L))
         (reverse L))))
 
+(: alloc-null-ai (-> pointer))
 (define (alloc-null-ai)
   (let ((null! (foreign-lambda* void ((ai ai))
                  "memset(ai,0,sizeof(*ai));"
@@ -333,20 +366,28 @@
         (ai (alloc-ai)))
     (null! ai)
     ai))
+
+(: _getaddrinfo ((or false string) (or false string) pointer pointer -> fixnum))
 (define _getaddrinfo
     (foreign-lambda int getaddrinfo c-string c-string ai (c-pointer ai)))
+
+(: freeaddrinfo (pointer -> undefined))
 (define freeaddrinfo
   (foreign-lambda void freeaddrinfo ai))
+
+(: _getnameinfo (bytevector fixnum * fixnum * fixnum fixnum -> fixnum))
 (define _getnameinfo
   (foreign-lambda int skt_getnameinfo scheme-pointer int scheme-pointer
                   int scheme-pointer int int))
 
+(: gai_strerror (fixnum -> string))
 (define gai_strerror (foreign-lambda c-string "gai_strerror" int))
 
 (define-foreign-variable eai/noname int "EAI_NONAME")
 
 ;; FIXME: hints constructor is craaaap
 ;; Returns a c-pointer; must call freeaddrinfo on result once used.
+(: getaddrinfo/ai ((or false string) (or false string) (or false fixnum) (or false fixnum) (or false fixnum) (or false fixnum) -> (or false pointer)))
 (define (getaddrinfo/ai node service family socktype protocol flags)
   (let-location ((res c-pointer))
     (let ((hints #f))
@@ -364,12 +405,15 @@
               (else
                (when res (freeaddrinfo res))   ;; correct??
                (network-error 'getaddrinfo (gai_strerror rc) node)))))))
+
+(: getaddrinfo ((or false string) (or false string) (or false fixnum) (or false fixnum) (or false fixnum) (or false fixnum) -> (list-of (struct addrinfo))))
 (define (getaddrinfo node service family socktype protocol flags)
   (let* ((ai (getaddrinfo/ai node service family socktype protocol flags))
          (addrinfo (ai-list->addrinfo ai)))
     (when ai (freeaddrinfo ai))
     addrinfo))
 
+(: address-information ((or string fixnum) (or string fixnum) #!rest * -> (list-of (struct addrinfo))))
 (define (address-information node service #!key family (type sock/stream) protocol flags)
   (let ((service (if (integer? service) (number->string service) service)))
     (getaddrinfo node service family type protocol flags)))
@@ -383,6 +427,7 @@
 ;; an inet or inet6 address (which may not match the socket family).  To avoid
 ;; this, specify "::" or "0.0.0.0" explicitly.
 ;; TODO: Port range should probably be checked.
+(: inet-address ((or false string) (or false integer) -> (struct sockaddr)))
 (define (inet-address ip port)
   (let ((port (and port
                       (cond ((and (exact? port) (number->string port)))
@@ -403,6 +448,7 @@
 ;; Note: (car (name-information addr flags: ni/numerichost)) ==
 ;;         (sockaddr-address (inet-address addr 0)), so there is some redundancy.
 ;; (name-information (inet-address "::1" 0))
+(: name-information ((or (struct sockaddr) string) #!optional fixnum -> (pair string (or string number))))
 (define (name-information saddr #!optional (flags 0))
   (define (massage ni)
     (cond ((string->number (cdr ni))
@@ -411,6 +457,7 @@
   (massage (getnameinfo (if (string? saddr) (inet-address saddr #f) saddr)
                         flags)))
 
+(: getnameinfo ((struct sockaddr) fixnum -> (pair string string)))
 (define (getnameinfo saddr flags)
   (let* ((sa (sockaddr-blob saddr))
          (salen (sockaddr-len saddr)))
@@ -429,9 +476,16 @@
 
 ;;; socket operations
 
+(: socket-connect-timeout (#!optional (or false integer) -> (or false integer)))
 (define socket-connect-timeout)
+
+(: socket-receive-timeout (#!optional (or false integer) -> (or false integer)))
 (define socket-receive-timeout)
+
+(: socket-send-timeout (#!optional (or false integer) -> (or false integer)))
 (define socket-send-timeout)
+
+(: socket-accept-timeout (#!optional (or false integer) -> (or false integer)))
 (define socket-accept-timeout)
 
 (let ()
@@ -462,8 +516,10 @@
 (define shut/wr SHUT_WR)
 (define shut/rdwr SHUT_RDWR)
 
+(: _close_socket (fixnum -> fixnum))
 (define _close_socket (foreign-lambda int "closesocket" int))
 
+(: _make_socket_nonblocking (fixnum -> boolean))
 (define _make_socket_nonblocking
   (foreign-lambda* bool ((int fd))
     "#ifdef _WIN32\n"
@@ -474,6 +530,7 @@
     "C_return(fcntl(fd, F_SETFL, val | O_NONBLOCK) != -1);\n"
     "#endif\n"))
 
+(: _set_nosigpipe (fixnum -> boolean))
 (define _set_nosigpipe
   (foreign-lambda* bool ((int fd))
     "#ifdef SO_NOSIGPIPE\n"
@@ -482,6 +539,7 @@
     "C_return(1);\n"
     "#endif\n"))
 
+(: select-for-read (fixnum -> fixnum))
 (define select-for-read
   (foreign-lambda* int ((int fd))
     "fd_set in;
@@ -494,6 +552,7 @@
      if(rv > 0) { rv = FD_ISSET(fd, &in) ? 1 : 0; }
      C_return(rv);") )
 
+(: select-for-write (fixnum -> fixnum))
 (define select-for-write
   (foreign-lambda* int ((int fd))
     "fd_set out;
@@ -507,6 +566,7 @@
      C_return(rv);") )
 
 ;; On Windows, non-blocking connection errors show up in except fds.
+(: select-for-write-or-except (fixnum -> fixnum))
 (define select-for-write-or-except
   (foreign-lambda* int ((int fd))
     "fd_set out, exc;
@@ -524,6 +584,7 @@
    #:network-timeout-error
    where "operation timed out" timeout so))
 
+(: block-for-timeout! ((or false symbol) (or false fixnum) fixnum keyword #!optional (or false procedure) -> undefined))
 (define (block-for-timeout! where timeout fd type #!optional cleanup)  ;; #f permitted for WHERE
   ;; No exported way to simultaneously wait on either an FD or a timeout event.
   (when timeout
@@ -534,10 +595,9 @@
   (##sys#thread-yield!)
   (when (##sys#slot ##sys#current-thread 13)
     (if cleanup (cleanup))
-    (##sys#signal-hook
-     #:network-timeout-error
-     where "operation timed out" timeout fd)))
+    (socket-timeout-error where timeout fd)))
 
+(: get-socket-error (fixnum -> (or false fixnum)))
 (define (get-socket-error s)
   ;; http://cr.yp.to/docs/connect.html describes alternative ways to retrieve
   ;; non-blocking socket errors.
@@ -558,6 +618,8 @@
 ;; Silly parsing of inet address string into host and port.
 ;; Note: if unparsable into host/port, return full string as hostname, and let caller deal with it.
 ;; If host or port is empty, returns #f for that field.
+;; Why not use irregex? -- crzcrz
+(: parse-inet-address (string -> string (or false string)))
 (define (parse-inet-address str)
   (let ((len (string-length str)))
     (if (= len 0)
@@ -588,9 +650,16 @@
                   (values str #f)) ;; an IPv4 address sans port
               )))))
 
-(define-record socket fileno family type protocol)  ;; NB socket? conflicts with Unit posix
+;; NB socket? conflicts with Unit posix
+(define-record socket
+  (fileno : fixnum)
+  (family : fixnum)
+  (type : fixnum)
+  (protocol : fixnum))
+
 (define-inline (%socket-fileno so)
   (##sys#slot so 1))
+
 (define-inline (check-socket so loc)
   (unless (socket? so)
     (type-error loc "argument is not a socket" so)))
@@ -604,11 +673,12 @@
              #;(non-nil (integer->protocol-type (socket-protocol s)) (socket-protocol s))
              )))
 
-(define (socket family socktype #!optional (protocol 0))
+(: create-socket (fixnum fixnum #!optional fixnum -> (struct socket)))
+(define (create-socket family socktype #!optional (protocol 0))
   (define _socket (foreign-lambda int "socket" int int int))
   (let ((s (_socket family socktype protocol)))
     (when (eq? _invalid_socket s)
-      (network-error/errno 'socket "cannot create socket"
+      (network-error/errno 'create-socket "cannot create socket"
                            (non-nil (integer->address-family family) family)
                            (non-nil (integer->socket-type socktype) socktype)
                            (non-nil (integer->protocol-type protocol) protocol)))
@@ -616,14 +686,15 @@
       ;; Immediately set all sockets in non-blocking mode, even UDP.
       ;; See http://lists.nongnu.org/archive/html/chicken-users/2013-06/msg00062.html
       (unless (_make_socket_nonblocking s)
-        (network-error/errno 'socket "unable to set socket to non-blocking" so))
+        (network-error/errno 'create-socket "unable to set socket to non-blocking" so))
       (unless (_set_nosigpipe s)
-        (network-error/errno 'socket "unable to set SO_NOSIGPIPE" so))
+        (network-error/errno 'create-socket "unable to set SO_NOSIGPIPE" so))
       so)))
 
 ;; Stolen from sql-de-lite (itself stolen from sqlite), but modified to respect
 ;; actual elapsed time instead of estimated elapsed time (to mostly avoid scheduling jitter).
 ;; The polling intervals are not altered, only the total elapsed time.
+(: busy-timeout (fixnum -> ((struct socket) fixnum -> boolean)))
 (define busy-timeout
   (let* ((delays '#(1 2 5 10 15 20 25 25  25  50  50 100))
          (ndelay (vector-length delays)))
@@ -647,6 +718,7 @@
 ;; Returns a special "transient" error (exn i/o net transient) if connection failure
 ;; was due to refusal, network down, etc.; in which case, the same or another
 ;; address could be tried later. (The socket is still closed, though.)
+(: socket-connect ((struct socket) (struct sockaddr) -> undefined))
 (define (socket-connect so saddr)
   (define _connect (foreign-lambda int "connect" int scheme-pointer int))
   (define (refused? err)
@@ -710,13 +782,14 @@
 ;;     value of protocol).  address-information returns 0 for type and protocol when
 ;;     not specified.  For safety, you should always provide "type:" or specify a
 ;;     service name (not port).
+(: socket-connect/ai ((list-of (struct addrinfo)) -> (struct socket)))
 (define (socket-connect/ai ais)
   (when (null? ais)
     (network-error 'socket-connect/ai "no addresses to connect to"))
   (let loop ((ais ais))
     (let* ((ai (car ais))
            (addr (addrinfo-address ai))
-           (so (socket (addrinfo-family ai) (addrinfo-socktype ai) 0)))
+           (so (create-socket (addrinfo-family ai) (addrinfo-socktype ai) 0)))
       (if (null? (cdr ais))
           (begin (socket-connect so addr) so)
           (condition-case
@@ -732,6 +805,7 @@
 ;; Using (inet-address #f nnn) will bind to the unspecified address, although that
 ;; may not match the socket type.
 
+(: socket-bind ((struct socket) (struct sockaddr) -> undefined))
 (define (socket-bind so saddr)
   (define _bind (foreign-lambda int "bind" int scheme-pointer int))
   (let ((b (_bind (socket-fileno so) (sockaddr-blob saddr) (sockaddr-len saddr))))
@@ -740,17 +814,20 @@
         (void))))
 
 ;; Listening on datagram socket throws an OS error.
+(: socket-listen ((struct socket) fixnum -> undefined))
 (define (socket-listen so backlog)
   (define _listen (foreign-lambda int "listen" int int))
   (let ((l (_listen (socket-fileno so) backlog)))
     (when (eq? -1 l)
       (network-error/errno 'socket-listen "cannot listen on socket" so))))
 
+(: socket-close ((struct socket) -> undefined))
 (define (socket-close so)
   (let ((s (socket-fileno so)))
     (when (fx= -1 (_close_socket s))
       (network-error/errno 'socket-close "could not close socket" so))))
 
+(: socket-close* ((struct socket) -> undefined))
 (define (socket-close* so)   ;; Close socket, ignoring any error.
   (_close_socket (socket-fileno so))
   (void))
@@ -758,6 +835,7 @@
 ;; Returns a socket object representing the accepted connection.
 ;; Does not currently return the socket address of the remote, although it could;
 ;; alternatively you can get it from getpeername.
+(: socket-accept ((struct socket) -> (struct socket)))
 (define (socket-accept so)
   (define _accept (foreign-lambda int "accept" int c-pointer c-pointer))
   (let ((s (socket-fileno so))
@@ -780,6 +858,7 @@
             (block-for-timeout! 'socket-accept to s #:input)
             (restart)))))))
 
+(: check-buffer-offsets (symbol fixnum fixnum fixnum -> undefined))
 (define (check-buffer-offsets loc buflen start end)
   (##sys#check-exact-integer start)
   (##sys#check-exact-integer end)
@@ -789,6 +868,7 @@
     (network-error loc "buffer offsets out of range" start end)))
 
 ;; Returns number of bytes received.  If 0, and socket is sock/stream, peer has shut down his side.
+(: socket-receive! ((struct socket) bytevector #!optional fixnum (or false fixnum) fixnum -> fixnum))
 (define (socket-receive! so buf #!optional (start 0) (end #f) (flags 0))
   (unless (bytevector? buf)
     (network-error 'socket-receive! "receive buffer must be a bytevector" buf))
@@ -801,6 +881,7 @@
 
 ;; Variant of socket-receive! which does not check so, buf, start, or len and which takes
 ;; read timeout as parameter.  Basically for use in socket ports.
+(: %socket-receive! ((struct socket) bytevector fixnum fixnum fixnum (or false fixnum) -> fixnum))
 (define (%socket-receive! so buf start len flags timeout)
   (define _recv_offset (foreign-lambda* int ((int s) (scheme-pointer buf) (int start)
                                              (int len) (int flags))
@@ -821,6 +902,7 @@
 ;; TODO: Each socket or perhaps thread should have a dedicated input buffer which is
 ;; equal to the largest LEN ever given here, to avoid excessive allocation.
 ;; TODO: Should LEN default to socket-receive-buffer-size ?
+(: socket-receive ((struct socket) fixnum #!optional fixnum -> bytevector))
 (define (socket-receive so len #!optional (flags 0))
   (let ((buf (make-bytevector len)))  ; checks len exact
     (check-socket so 'socket-receive)
@@ -834,6 +916,7 @@
 ;; received.
 ;; NB Cut-and-paste from socket-receive! -- not clear whether we can safely
 ;; use recvfrom with NULL socket address to simulate recv() on all platforms.
+(: socket-receive-from! ((struct socket) bytevector #!optional fixnum (or false fixnum) fixnum -> fixnum (or false (struct sockaddr))))
 (define (socket-receive-from! so buf #!optional (start 0) (end #f) (flags 0))
   (unless (bytevector? buf)
     (network-error 'socket-receive-from! "receive buffer must be a bytevector" buf))
@@ -845,6 +928,7 @@
     (let ((R (%socket-receive-from! so buf start (fx- end start) flags (socket-receive-timeout))))
       (values (car R) (cdr R)))))
 
+(: %socket-receive-from! ((struct socket) bytevector fixnum fixnum fixnum (or false fixnum) -> (pair fixnum (or false (struct sockaddr)))))
 (define (%socket-receive-from! so buf start len flags timeout)
   (define _recvfrom_offset (foreign-lambda* int ((int s) (scheme-pointer buf) (int start)
                                                  (int len) (int flags)
@@ -866,6 +950,7 @@
                  (cons n
                        (sa->sockaddr (location addr) addrlen)))))))))
 
+(: unix-address (string -> (struct sockaddr)))
 (define (unix-address path)
   (cond-expand
    (AF_UNIX
@@ -889,6 +974,7 @@
 ;; Receive up to LEN bytes from unconnected socket and return 2 values:
 ;; the received bytevector and the socket address from whence it came.
 ;; See TODOs at socket-receive.
+(: socket-receive-from ((struct socket) fixnum #!optional fixnum -> bytevector (or false (struct sockaddr))))
 (define (socket-receive-from so len #!optional (flags 0))
   (let ((buf (make-bytevector len))) ; checks len exact
     (check-socket so 'socket-receive-from)
@@ -898,13 +984,17 @@
         (values (if (= len n) buf (bytevector-copy buf 0 n))
                 (cdr R))))))
 
+(: socket-receive-ready? ((struct socket) -> boolean))
 (define (socket-receive-ready? so)
   (let ((f (select-for-read (socket-fileno so))))
     (when (eq? -1 f)
       (network-error/errno 'socket-receive-ready? "unable to check socket for input" so))
     (eq? 1 f)))
+
+(: socket-accept-ready? ((struct socket) -> boolean))
 (define socket-accept-ready? socket-receive-ready?)
 
+(: socket-send ((struct socket) bytevector #!optional fixnum (or false fixnum) fixnum -> fixnum))
 (define (socket-send so buf #!optional (start 0) (end #f) (flags 0))
   (unless (bytevector? buf)
     (network-error 'socket-send "send buffer must be a bytevector" buf))
@@ -914,6 +1004,8 @@
          (end (or end buflen)))
     (check-buffer-offsets 'socket-send buflen start end)
     (%socket-send so buf start (fx- end start) flags (socket-send-timeout))))
+
+(: %socket-send ((struct socket) bytevector fixnum fixnum fixnum (or false fixnum) -> fixnum))
 (define (%socket-send so buf start len flags timeout)
   (define _send_offset (foreign-lambda* int ((int s) (scheme-pointer buf) (int start)
                                              (int len) (int flags))
@@ -934,12 +1026,19 @@
 ;; If #f, attempt to send as much as possible.  Only question is whether it is safe to exceed
 ;; the socket send buffer size, which may (according to Microsoft pages) cause stalling until
 ;; delayed ACKs come back.
+(: socket-send-size (#!optional (or false fixnum) -> (or false fixnum)))
 (define socket-send-size (make-parameter 16384))
+
+(: socket-send-buffer-size (#!optional (or false fixnum) -> (or false fixnum)))
 (define socket-send-buffer-size (make-parameter #f))
+
 ;;(define socket-receive-size (make-parameter 1024))      ;;?
+
+(: socket-receive-buffer-size (#!optional fixnum -> fixnum))
 (define socket-receive-buffer-size (make-parameter 4096))
 
 (define-foreign-variable +maximum-string-length+ int "C_HEADER_SIZE_MASK")  ;; horrible
+(: %socket-send-all ((struct socket) bytevector fixnum fixnum fixnum (or false fixnum) (or false fixnum) -> undefined))
 (define (%socket-send-all so buf start slen flags timeout chunksz)
   (let ((chunksz (or chunksz +maximum-string-length+)))
     (let loop ((len slen) (start start))
@@ -949,6 +1048,7 @@
             (loop (fx- len n) (fx+ start n))
             (void))))))
 
+(: socket-send-all ((struct socket) bytevector #!optional fixnum (or false fixnum) fixnum -> undefined))
 (define (socket-send-all so buf #!optional (start 0) (end #f) (flags 0))
   (unless (bytevector? buf)
     (network-error 'socket-send-all "send buffer must be a bytevector" buf))
@@ -963,6 +1063,7 @@
 
 ;; Like socket-send, but used for connectionless protocols; sends to non-connected
 ;; address SADDR.
+(: socket-send-to ((struct socket) bytevector (struct sockaddr) #!optional fixnum (or false fixnum) fixnum -> fixnum))
 (define (socket-send-to so buf saddr #!optional (start 0) (end #f) (flags 0))
   (unless (bytevector? buf)
     (network-error 'socket-send-to "send buffer must be a bytevector" buf))
@@ -972,6 +1073,8 @@
          (end (or end buflen)))
     (check-buffer-offsets 'socket-send-to buflen start end)
     (%socket-send-to so buf saddr start (fx- end start) flags (socket-send-timeout))))
+
+(: %socket-send-to ((struct socket) bytevector (struct sockaddr) fixnum fixnum fixnum (or false fixnum) -> fixnum))
 (define (%socket-send-to so buf saddr start len flags timeout)
   (define _sendto_offset (foreign-lambda* int ((int s) (scheme-pointer buf)
                                                (int start) (int len) (int flags)
@@ -994,6 +1097,7 @@
 
 ;; Shutdown socket.  If socket is not connected, silently ignore the error, because
 ;; the peer may have already initiated shutdown.  That behavior should perhaps be configurable.
+(: socket-shutdown ((struct socket) fixnum -> undefined))
 (define (socket-shutdown so how)  ;; how: shut/rd, shut/wr, shut/rdwr
   (define _shutdown (foreign-lambda int "shutdown" int int))
   (when (eq? -1 (_shutdown (socket-fileno so) how))
@@ -1005,6 +1109,7 @@
 ;; Return #f for unbound socket.  On Windows, must test WSAEINVAL.
 ;; On UNIX, testing for port 0 should be sufficient.
 ;; UNIX sockets don't have a name; just return #f.
+(: socket-name ((struct socket) -> (or false (struct sockaddr))))
 (define (socket-name so)   ;; a legacy name
   (define _free (foreign-lambda void "C_free" c-pointer))
   (cond #? (AF_UNIX
@@ -1026,6 +1131,7 @@
                           #f
                           (network-error/errno 'socket-name "unable to get socket name" so))))))))))
 
+(: socket-peer-name ((struct socket) -> (or false (struct sockaddr))))
 (define (socket-peer-name so)
   (define _free (foreign-lambda void "C_free" c-pointer))
   (let-location ((len int))
@@ -1040,6 +1146,7 @@
                 (network-error/errno* 'socket-peer-name err
                                       "unable to get socket peer name" so)))))))
 
+(: _getsockname (fixnum pointer -> pointer))
 (define _getsockname
   (foreign-lambda* c-pointer ((int s) ((c-pointer int) len))
     "struct sockaddr_storage *ss;"
@@ -1047,6 +1154,8 @@
     "*len = sizeof(*ss);"
     "if (getsockname(s, (struct sockaddr *)ss, (socklen_t *)len) != 0) C_return(NULL);"
     "C_return(ss);"))
+
+(: _getpeername (fixnum pointer -> pointer))
 (define _getpeername
   (foreign-lambda* c-pointer ((int s) ((c-pointer int) len))
     "struct sockaddr_storage *ss;"
@@ -1087,9 +1196,11 @@
 (define-inline (%socket-port-data-input-abandoned? data)  (##sys#slot data 1))
 (define-inline (%socket-port-data-output-abandoned? data) (##sys#slot data 2))
 
+(: socket-i/o-port->socket ((or input-port output-port) -> (struct socket)))
 (define (socket-i/o-port->socket p)
   (%socket-port-data-socket (socket-port-data p)))
 
+(: socket-i/o-ports ((struct socket) #!optional symbol -> input-port output-port))
 (define (socket-i/o-ports so #!optional (enc 'utf-8))
   (let* ((fd (socket-fileno so))
          (input-buffer-size (socket-receive-buffer-size))
@@ -1264,6 +1375,7 @@
     (##sys#setslot out 15 enc)
     (values in out) ) )
 
+(: socket-abandon-port ((or input-port output-port) -> undefined))
 (define (socket-abandon-port p)
   (let ((d (socket-port-data p)))
     (if (input-port? p)
@@ -1274,6 +1386,7 @@
 
 ;; Taken from Unit tcp. We no longer depend on tcp, so we need
 ;; to start up the network ourselves.
+(: socket-startup (-> boolean))
 (define socket-startup
   (foreign-lambda* bool () "
 #ifdef _WIN32
