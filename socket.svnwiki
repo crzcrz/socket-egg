@@ -15,6 +15,12 @@ as well as UNIX sockets.
 All socket operations block only the calling thread; other threads can
 continue to run, even on Windows platforms.
 
+=== API changes compared to CHICKEN 5
+
+* The socket constructor {{socket}} has been renamed to {{create-socket}}.
+* Buffers passed to the send and receive procedures must be bytevectors; strings are no longer accepted.  {{socket-receive}} and {{socket-receive-from}} return bytevectors instead of strings.
+* {{socket-i/o-ports}} accepts an optional text encoding argument.
+
 [[toc:]]
 
 === Socket interface
@@ -22,14 +28,14 @@ continue to run, even on Windows platforms.
 ==== Socket creation
 
 <record>socket</record><br>
-<procedure>(socket family type #!optional (protocol 0))</procedure><br>
+<procedure>(create-socket family type #!optional (protocol 0))</procedure><br>
 <procedure>(socket? so)</procedure><br>
 <procedure>(socket-fileno so)</procedure><br>
 <procedure>(socket-family so)</procedure><br>
 <procedure>(socket-type so)</procedure><br>
 <procedure>(socket-protocol so)</procedure><br>
 
-Socket objects.  You construct a socket using the {{socket}} procedure,
+Socket objects.  You construct a socket using the {{create-socket}} procedure,
 passing an address family {{af/*}} constant for {{family}} (IPv4, IPv6) and a
 socket type {{sock/*}} constant for socket {{type}} (TCP, UDP).  {{protocol}}
 should almost always be zero, unless you are creating raw sockets; it is
@@ -49,9 +55,9 @@ and {{socket-accept}}.
 
 Example:
 
- (socket af/inet sock/stream)
+ (create-socket af/inet sock/stream)
    ; => #<socket fd:19 af/inet sock/stream>
- (socket af/inet6 sock/dgram)
+ (create-socket af/inet6 sock/dgram)
    ; => #<socket fd:20 af/inet6 sock/dgram>
 
 <constant>af/inet</constant><br>
@@ -292,11 +298,11 @@ the appropriate family and type.
 
 Examples:
   ;; Connect to localhost:22 over IPv4.
-  (define so (socket af/inet sock/stream))
+  (define so (create-socket af/inet sock/stream))
   (socket-connect so (inet-address "127.0.0.1" 22))
 
   ;; Connect to localhost:22 over IPv6.
-  (define so (socket af/inet6 sock/stream))
+  (define so (create-socket af/inet6 sock/stream))
   (socket-connect so (inet-address "::1" 22))
 
   ;; Connect to localhost:22 over IPv4 and return the connected socket.
@@ -323,17 +329,17 @@ Examples:
 Binds socket {{so}} to socket address {{saddr}}.  The return value is unspecified.
 
  ; Bind to the IPv4 unspecified address on port 8000.
- (define so (socket af/inet sock/stream))
+ (define so (create-socket af/inet sock/stream))
  (socket-bind so (inet-address "0.0.0.0" 8000))
 
  ; Bind to the IPv6 unspecified address on port 8000.  This may also
  ; allow IPv4 connections, depending on your system settings. 
- (define so (socket af/inet6 sock/stream))
+ (define so (create-socket af/inet6 sock/stream))
  (socket-bind so (inet-address "::" 8000))
 
  ; Bind to the IPv6 unspecified address on port 8000, limiting
  ; connections to IPv6 only.
- (define so (socket af/inet6 sock/stream))
+ (define so (create-socket af/inet6 sock/stream))
  (set! (ipv6-v6-only? so) #t)
  (socket-bind so (inet-address "::" 8000))
 
@@ -421,10 +427,10 @@ to describe a socket address.
 <procedure>(socket-receive! so buf #!optional (start 0) (end #f) (flags 0))</procedure>
 <procedure>(socket-receive-ready? so)</procedure>
 
-Receives data from socket {{so}} and writes it into {{buf}}, which may be a
-string or a blob.  {{start}} and {{end}} are optional offsets into {{buf}}; the
+Receives data from socket {{so}} and writes it into {{buf}}, which must be a
+bytevector.  {{start}} and {{end}} are optional offsets into {{buf}}; the
 call attempts to read {{end}} - {{start}} = {{len}} bytes.  If {{end}} is {{#f}}, it
-is interpreted as the end of the blob or string.
+is interpreted as the end of {{buf}}.
 
 This call will block until data is available, but other threads can
 proceed.  If the receive does not complete within
@@ -441,7 +447,7 @@ the next datagram, the rest of the data is irrevocably lost.
 <procedure>(socket-receive so len #!optional (flags 0))</procedure>
 
 Receives up to {{len}} bytes from data from socket {{so}} and returns it
-in a string (sized to fit the returned data).  Otherwise, it behaves
+in a bytevector (sized to fit the returned data).  Otherwise, it behaves
 like {{socket-receive!}}.
 
 <procedure>(socket-receive-from! so buf #!optional (start 0) (end #f) (flags 0))</procedure>
@@ -453,7 +459,7 @@ datagram socket, returning 2 values: the number of bytes read, and a
 <procedure>(socket-receive-from so len #!optional (flags 0))</procedure>
 
 Receives up to {{len}} bytes from data from socket {{so}} and returns two
-values: a string (sized to fit the returned data), and a {{sockaddr}}
+values: a bytevector (sized to fit the returned data), and a {{sockaddr}}
 object representing the source.  Otherwise, it behaves like
 {{socket-receive-from!}}.
 
@@ -461,10 +467,10 @@ object representing the source.  Otherwise, it behaves like
 
 <procedure>(socket-send so buf #!optional (start 0) (end #f) (flags 0))</procedure>
 
-Sends data to socket {{so}} from the buffer {{buf}}, which may be a
-string or a blob.  {{start}} and {{end}} are optional offsets into {{buf}}; the
+Sends data to socket {{so}} from the buffer {{buf}}, which must be a
+bytevector.  {{start}} and {{end}} are optional offsets into {{buf}}; the
 call attempts to write {{end}} - {{start}} = {{len}} bytes.  If {{end}} is {{#f}}, it
-is interpreted as the end of the blob or string.
+is interpreted as the end of {{buf}}.
 
 This call will block until at least some data is sent, but other
 threads can proceed.  If the send does not complete within
@@ -492,11 +498,13 @@ buffer divided into, say, 512-byte datagrams.
 
 ==== I/O ports
 
-<procedure>(socket-i/o-ports so)</procedure>
+<procedure>(socket-i/o-ports so #!optional (enc 'utf-8))</procedure>
 
 Constructs an input port I and an output port O associated with
 the connected socket {{so}}, returning {{(values I O)}}.  This procedure
-works on both stream and datagram sockets.
+works on both stream and datagram sockets.  The optional argument {{enc}}
+specifies the text encoding used for character i/o on both ports, and
+defaults to {{utf-8}}.
 
 To enable output buffering on stream socket ports, see the parameter
 {{socket-send-buffer-size}}.  Setting it to a value of 1024 bytes is
@@ -707,20 +715,20 @@ interface.
 <procedure>(set-socket-option s level name val)</procedure>
 
 Set the value of option {{name}} at socket level {{level}} on socket {{s}} to {{val}}.
-{{val}} may be a fixnum or a boolean.  It may also be a blob or a string; if so, the raw
+{{val}} may be a fixnum or a boolean.  It may also be a bytevector or a string; if so, the raw
 contents are passed to the option, which is useful when a structure is required.  The return value is unspecified.
 
 If an unsupported option or level is requested, a condition of type
 {{(exn i/o net unsupported)}} is raised.
 
 Note: due to the vagaries of structure member alignment (and 32 vs. 64-bit sizes), it's
-not generally safe to pack raw data yourself into a blob or a SRFI-4 vector.  Instead, you
-should treat the blob contents as a C struct.  See the longer example down the page
+not generally safe to pack raw data yourself into a bytevector or a SRFI-4 vector.  Instead, you
+should treat the bytevector contents as a C struct.  See the longer example down the page
 for more.
 
  (set-socket-option S ipproto/tcp tcp/nodelay 1)
  (set-socket-option S ipproto/tcp tcp/nodelay (make-string 4 #\x0))
- (set-socket-option S sol/socket so/rcvlowat (u32vector->blob/shared (u32vector #x01020304)))
+ (set-socket-option S sol/socket so/rcvlowat (u32vector->bytevector/shared (u32vector #x01020304)))
 
 <procedure>(get-socket-option s level name #!optional (len #f))</procedure>
 
@@ -840,13 +848,13 @@ not currently have a high-level equivalent.  {{so/linger}} usually takes and ret
 (But not always!)
 
 The approach below encases the {{struct linger}} in an
-appropriately-sized blob and creates an encoder and decoder for this
+appropriately-sized bytevector and creates an encoder and decoder for this
 structure.  Any useful option taking a structure value should ideally
 have a high-level interface created for it instead.
 
  (define _linger_size (foreign-value "sizeof(struct linger)" int))
  (define (encode-linger-option state time)
-   (let ((blob (make-blob _linger_size)))
+   (let ((blob (make-bytevector _linger_size)))
      ((foreign-lambda* void ((scheme-pointer ptr) (bool onoff) (int linger))
                        "struct linger *p = ptr;"
                        "p->l_onoff = onoff; p->l_linger = linger;")
